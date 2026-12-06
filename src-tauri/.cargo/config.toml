@@ -1,0 +1,17 @@
+# 项目级 Cargo 镜像配置（仅影响本项目的 Rust 依赖下载）
+# 国内网络下 crates.io 索引常超时，改用 rsproxy.cn sparse 镜像。
+# 此文件为项目级配置，仅影响本项目，不修改全局 ~/.cargo 配置。
+# 如需使用自定义镜像，可修改本文件或设置环境变量 CARGO_SOURCE_CRATES_IO_REPLACE_WITH。
+
+[registries.crates-io]
+protocol = "sparse"
+
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+retry = 5
+git-fetch-with-cli = true

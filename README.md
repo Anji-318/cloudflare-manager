@@ -14,6 +14,7 @@
 
 - [x] 多账户管理：添加、编辑、删除、切换账户，每个账户可设置本地自定义头像（PNG/JPG/WebP/GIF/BMP/SVG/ICO，点击头像直接更换，未设置时按名字自动生成彩色字母头像）
 - [x] 双认证方式：**API Token**（`Authorization: Bearer`）与 **Global API Key**（`X-Auth-Email` + `X-Auth-Key`）均支持，每个账户可独立选择
+- [x] 半自动注册向导：待注册队列（邮箱 + 一键生成 20 位密码，密码加密存储）、流程状态引导、一键打开官网注册页 / API 令牌页；填表、真人验证与邮箱验证由用户手动完成，注册后粘贴 Global API Key 即可校验入库
 - [x] 凭据加密存储（AES-256-GCM），切换账户时从本地存储实时读取对应密钥
 - [x] 账户域名数独立统计，按各账户 Token 精确计数
 - [x] 域名列表、DNS 记录管理（增删改查、代理开关）
@@ -45,7 +46,7 @@ npm run build
 构建产物：
 
 - 可执行文件：`src-tauri\target\release\cloudflare-manager.exe`
-- 安装包：`src-tauri\target\release\bundle\nsis\cloudflare-manager_0.3.6_x64-setup.exe`
+- 安装包：`src-tauri\target\release\bundle\nsis\cloudflare-manager_0.3.7_x64-setup.exe`
 
 ### 快速构建脚本
 
@@ -62,7 +63,8 @@ build.bat
    - 用 API Token：邮箱仅作备注，可留空。
    - 用 Global API Key：邮箱必填，且必须是该密钥所属账号的 Cloudflare 登录邮箱。
    - 粘贴 37 位十六进制密钥时，应用会自动识别为 Global API Key。
-3. 切换账户时，应用会自动清空上一个账户的缓存数据并重新加载当前页面。
+3. 还没有 Cloudflare 账号时，点击 **注册账号** 打开注册向导：先把邮箱和密码（可自动生成 20 位）加入待注册队列，再逐个打开官网手动完成注册与邮箱验证，最后把 Global API Key 粘贴回来即可校验入库，向导会自动提示下一个待注册账号。
+4. 切换账户时，应用会自动清空上一个账户的缓存数据并重新加载当前页面。
 
 ## API Token 推荐权限
 
@@ -105,7 +107,7 @@ cloudflare多账户管理系统/
 │   ├── build.rs
 │   └── tauri.conf.json
 ├── LICENSE-MIT / LICENSE-APACHE   # 开源许可证（MIT OR Apache-2.0 双许可）
-├── CHANGELOG-v0.3.3.md / CHANGELOG-v0.3.5.md / CHANGELOG-v0.3.6.md   # 更新日志
+├── CHANGELOG-v0.3.3.md / CHANGELOG-v0.3.5.md / CHANGELOG-v0.3.6.md / CHANGELOG-v0.3.7.md   # 更新日志
 ├── build.bat                     # Windows 快速构建脚本
 ├── .gitignore                    # Git 忽略配置
 ├── package.json

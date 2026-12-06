@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_store::StoreExt;
 use tokio::time::{sleep, Duration};
 
@@ -74,6 +74,9 @@ pub struct Account {
     /// 自定义头像（data URL，96x96 JPEG）；旧数据无此字段时为 None
     #[serde(default)]
     pub avatar: Option<String>,
+    /// 账户登录密码（AES-256-GCM 加密）；旧数据无此字段时为 None
+    #[serde(default)]
+    pub password_encrypted: Option<String>,
 }
 
 /// 前端提交的凭据（新增/编辑账户、验证凭据时使用）
@@ -84,6 +87,9 @@ pub struct Credential {
     #[serde(default)]
     pub email: String,
     pub secret: String,
+    /// 账户登录密码（可选；非空时加密持久化，留空则保留原值）
+    #[serde(default)]
+    pub password: String,
 }
 
 /// 运行期使用的认证信息（已解密）
@@ -264,12 +270,31 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             validate_credential,
+            generate_signup_password,
+            list_signup_drafts,
+            save_signup_draft,
+            batch_save_signup_drafts,
+            get_signup_draft_password,
+            set_signup_draft_status,
+            delete_signup_draft,
+            autofill_signup_fields,
+            restore_main_window,
+            open_signup_window,
+            wait_for_signup_form,
+            get_signup_window_status,
+            retry_signup_window,
+            launch_browser_assistant,
+            browser_get_targets,
+            fill_signup_window,
+            check_signup_captcha,
+            submit_signup_form,
             get_app_version,
             update_account_avatar,
             count_zones,
             save_account,
             list_accounts,
             get_account_token,
+            get_account_secrets,
             delete_account,
             set_current_account,
             clear_current_account,
@@ -417,6 +442,10 @@ async fn save_account(
 
     let auth = CfAuth::from_credential(&credential);
     account.token_encrypted = encrypt_token(&auth.secret)?;
+    // 登录密码：传入了新值才覆盖，留空保留原值
+    if !credential.password.trim().is_empty() {
+        account.password_encrypted = Some(encrypt_token(credential.password.trim())?);
+    }
 
     // Auto-fetch Cloudflare account ID if not provided
     if account.account_id.as_deref().unwrap_or("").is_empty() {
@@ -452,6 +481,343 @@ async fn save_account(
     store.set("accounts", serde_json::to_value(&accounts).map_err(|e| e.to_string())?);
     store.save().map_err(|e| e.to_string())?;
     Ok(account)
+}
+
+// ===== 注册向导（自动填表 + 人工验证）=====
+// 边界：应用负责生成密码、保存待注册队列（密码加密存储）、用系统浏览器打开官网页面，
+// 并可通过系统剪贴板 + SendKeys 把邮箱/密码自动填入注册页（仅填表，不接管提交）。
+// Turnstile 人机验证、邮箱验证、提交注册，以及 Global API Key 的查看与粘贴仍由用户手动完成。
+// 应用不提取验证链接、不绕过任何人机验证机制。
+
+/// 待注册草稿（队列中的一项）。密码只存密文，明文仅在用户点“复制密码”时临时解密。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SignupDraft {
+    pub id: String,
+    pub email: String,
+    pub password_encrypted: String,
+    /// pending（待注册）| opened（已打开官网）| key_pending（待粘贴 Key）| done（已入库）
+    pub status: String,
+    pub created_at: i64,
+}
+
+fn load_signup_drafts(app: &AppHandle) -> Result<Vec<SignupDraft>, String> {
+    let store = get_store(app)?;
+    Ok(store
+        .get("signup_drafts")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+fn persist_signup_drafts(app: &AppHandle, drafts: &Vec<SignupDraft>) -> Result<(), String> {
+    let store = get_store(app)?;
+    store.set(
+        "signup_drafts",
+        serde_json::to_value(drafts).map_err(|e| e.to_string())?,
+    );
+    store.save().map_err(|e| e.to_string())
+}
+
+/// 生成 20 位注册密码：大小写字母 + 数字 + 特殊字符，保证至少含一位数字和一位特殊字符
+/// （Cloudflare 注册要求密码至少 8 位并包含数字与特殊字符）。
+#[tauri::command]
+fn generate_signup_password() -> Result<String, String> {
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DIGITS: &[u8] = b"0123456789";
+    const SPECIALS: &[u8] = b"!@#$%^&*_-+=";
+    let rng = SystemRandom::new();
+    // 拒绝采样，避免取模偏差
+    let pick = |rng: &SystemRandom, set: &[u8]| -> Result<u8, String> {
+        let mut b = [0u8; 1];
+        let limit = (256 / set.len() * set.len()) as u16;
+        loop {
+            rng.fill(&mut b).map_err(|e| e.to_string())?;
+            if (b[0] as u16) < limit {
+                return Ok(set[(b[0] as usize) % set.len()]);
+            }
+        }
+    };
+    let mut chars: Vec<u8> = Vec::with_capacity(20);
+    chars.push(pick(&rng, DIGITS)?);
+    chars.push(pick(&rng, SPECIALS)?);
+    let all: Vec<u8> = [LETTERS, DIGITS, SPECIALS].concat();
+    for _ in 0..18 {
+        chars.push(pick(&rng, &all)?);
+    }
+    // Fisher-Yates 打乱，避免数字/特殊字符落在固定位置
+    for i in (1..chars.len()).rev() {
+        let mut b = [0u8; 1];
+        rng.fill(&mut b).map_err(|e| e.to_string())?;
+        let j = (b[0] as usize) % (i + 1);
+        chars.swap(i, j);
+    }
+    String::from_utf8(chars).map_err(|e| e.to_string())
+}
+
+/// 基本邮箱格式校验：一个 @、@ 前后非空、域名含点且不以点开头/结尾。
+fn is_valid_email(email: &str) -> bool {
+    let email = email.trim();
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || !domain.contains('.') {
+        return false;
+    }
+    if email.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    true
+}
+
+#[tauri::command]
+fn list_signup_drafts(app: AppHandle) -> Result<Vec<SignupDraft>, String> {
+    load_signup_drafts(&app)
+}
+
+#[tauri::command]
+fn save_signup_draft(
+    app: AppHandle,
+    email: String,
+    password: String,
+) -> Result<SignupDraft, String> {
+    let email = email.trim().to_string();
+    if email.is_empty() || password.is_empty() {
+        return Err("邮箱和密码不能为空".to_string());
+    }
+    if !is_valid_email(&email) {
+        return Err("邮箱格式不正确，请检查后重试".to_string());
+    }
+
+    let store = get_store(&app)?;
+    let accounts: Vec<Account> = store
+        .get("accounts")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if accounts
+        .iter()
+        .any(|a| a.email.eq_ignore_ascii_case(&email))
+    {
+        return Err(format!("邮箱 {} 已在账户库中，无需重复注册", email));
+    }
+
+    let mut drafts = load_signup_drafts(&app)?;
+    // 同一邮箱重复保存视为更新密码并重置状态
+    if let Some(existing) = drafts
+        .iter_mut()
+        .find(|d| d.email.eq_ignore_ascii_case(&email))
+    {
+        existing.password_encrypted = encrypt_token(&password)?;
+        existing.status = "pending".to_string();
+        let draft = existing.clone();
+        persist_signup_drafts(&app, &drafts)?;
+        return Ok(draft);
+    }
+    let now = chrono::Utc::now();
+    // 随机后缀避免同一毫秒内连续入队导致 id 冲突
+    let mut rand_bytes = [0u8; 3];
+    SystemRandom::new()
+        .fill(&mut rand_bytes)
+        .map_err(|e| e.to_string())?;
+    let suffix = rand_bytes
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>();
+    let draft = SignupDraft {
+        id: format!("draft_{}_{}", now.timestamp_millis(), suffix),
+        email,
+        password_encrypted: encrypt_token(&password)?,
+        status: "pending".to_string(),
+        created_at: now.timestamp(),
+    };
+    drafts.push(draft.clone());
+    persist_signup_drafts(&app, &drafts)?;
+    Ok(draft)
+}
+
+/// 批量入队：一次保存多个邮箱。每个邮箱自动生成强密码，返回入队结果与跳过原因。
+/// 已被账户库收录或队列已存在的邮箱会跳过，避免重复注册。
+#[tauri::command]
+fn batch_save_signup_drafts(app: AppHandle, emails: Vec<String>) -> Result<BatchSignupResult, String> {
+    let store = get_store(&app)?;
+    let accounts: Vec<Account> = store
+        .get("accounts")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut drafts = load_signup_drafts(&app)?;
+    let mut added = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+
+    for raw in emails {
+        let email = raw.trim().to_string();
+        if email.is_empty() {
+            continue;
+        }
+        let in_accounts = accounts
+            .iter()
+            .any(|a| a.email.eq_ignore_ascii_case(&email));
+        let in_drafts = drafts
+            .iter()
+            .any(|d| d.email.eq_ignore_ascii_case(&email));
+        if in_accounts || in_drafts || !is_valid_email(&email) {
+            let reason = if in_accounts {
+                "已在账户库"
+            } else if in_drafts {
+                "已在队列"
+            } else {
+                "邮箱格式错误"
+            };
+            skipped.push(format!("{}（{}）", email, reason));
+            continue;
+        }
+        let password = generate_signup_password()?;
+        let now = chrono::Utc::now();
+        let mut rand_bytes = [0u8; 3];
+        SystemRandom::new()
+            .fill(&mut rand_bytes)
+            .map_err(|e| e.to_string())?;
+        let suffix = rand_bytes
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>();
+        drafts.push(SignupDraft {
+            id: format!("draft_{}_{}", now.timestamp_millis(), suffix),
+            email,
+            password_encrypted: encrypt_token(&password)?,
+            status: "pending".to_string(),
+            created_at: now.timestamp(),
+        });
+        added += 1;
+    }
+    if added > 0 {
+        persist_signup_drafts(&app, &drafts)?;
+    }
+    Ok(BatchSignupResult { added, skipped })
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BatchSignupResult {
+    pub added: usize,
+    pub skipped: Vec<String>,
+}
+
+#[tauri::command]
+fn get_signup_draft_password(app: AppHandle, id: String) -> Result<String, String> {
+    let drafts = load_signup_drafts(&app)?;
+    let draft = drafts
+        .iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| "草稿不存在".to_string())?;
+    decrypt_token(&draft.password_encrypted)
+}
+
+#[tauri::command]
+fn set_signup_draft_status(app: AppHandle, id: String, status: String) -> Result<(), String> {
+    if !matches!(
+        status.as_str(),
+        "pending" | "opened" | "key_pending" | "done"
+    ) {
+        return Err(format!("未知状态: {}", status));
+    }
+    let mut drafts = load_signup_drafts(&app)?;
+    let draft = drafts
+        .iter_mut()
+        .find(|d| d.id == id)
+        .ok_or_else(|| "草稿不存在".to_string())?;
+    draft.status = status;
+    persist_signup_drafts(&app, &drafts)
+}
+
+#[tauri::command]
+fn delete_signup_draft(app: AppHandle, id: String) -> Result<(), String> {
+    let mut drafts = load_signup_drafts(&app)?;
+    drafts.retain(|d| d.id != id);
+    persist_signup_drafts(&app, &drafts)
+}
+
+/// 将字符串编码为 PowerShell -EncodedCommand 所需的 UTF-16LE Base64。
+/// 用 EncodedCommand 传脚本可彻底规避 cmd/powershell 的引号转义问题。
+fn encode_powershell_command(script: &str) -> String {
+    let utf16: Vec<u16> = script.encode_utf16().collect();
+    let mut bytes = Vec::with_capacity(utf16.len() * 2);
+    for unit in &utf16 {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    BASE64.encode(bytes)
+}
+
+/// 自动填表：把邮箱/密码写入系统剪贴板并发送到当前前台窗口的光标处。
+///
+/// 关键设计（修复"卡死""粘进应用自己""不生效"三个 bug）：
+/// 1. async + spawn_blocking + 15s 超时：PowerShell 不阻塞 Tauri 主线程；
+/// 2. 本命令在应用窗口已最小化之后调用——此时浏览器自然成为前台窗口，
+///    PowerShell 绝不尝试 AppActivate（Windows 前台锁定会让后台进程激活失败），
+///    只做 Set-Clipboard + SendKeys，粘贴必然落在用户预先点好的光标处；
+/// 3. 脚本不查找任何窗口、不含 "Cloudflare" 字样，不可能命中应用自身。
+/// 仅填字段，不点击提交、不触碰真人验证。fields: "email" | "password" | "both"
+#[tauri::command]
+async fn autofill_signup_fields(
+    email: String,
+    password: String,
+    fields: String,
+) -> Result<String, String> {
+    let do_email = fields == "email" || fields == "both";
+    let do_password = fields == "password" || fields == "both";
+    if !do_email && !do_password {
+        return Err("未知的填表字段类型".to_string());
+    }
+    let ps_quote = |s: &str| s.replace('\'', "''");
+
+    // 只操作剪贴板和 SendKeys：应用已最小化，浏览器是前台，光标在输入框里。
+    let mut lines: Vec<String> = vec![
+        "Add-Type -AssemblyName System.Windows.Forms | Out-Null".to_string(),
+        "Start-Sleep -Milliseconds 300".to_string(),
+    ];
+    if do_email {
+        lines.push(format!("Set-Clipboard -Value '{}'", ps_quote(email.trim())));
+        lines.push("[System.Windows.Forms.SendKeys]::SendWait('^v')".to_string());
+        lines.push("Start-Sleep -Milliseconds 300".to_string());
+    }
+    if do_password {
+        if fields == "both" {
+            // Email and password boxes are adjacent on the signup page.
+            lines.push("[System.Windows.Forms.SendKeys]::SendWait('{TAB}')".to_string());
+            lines.push("Start-Sleep -Milliseconds 300".to_string());
+        }
+        lines.push(format!("Set-Clipboard -Value '{}'", ps_quote(&password)));
+        lines.push("[System.Windows.Forms.SendKeys]::SendWait('^v')".to_string());
+        lines.push("Start-Sleep -Milliseconds 300".to_string());
+    }
+    // 粘贴完成后清空剪贴板，避免密码长时间驻留。
+    lines.push("Set-Clipboard -Value ''".to_string());
+    lines.push("Write-Output 'OK'".to_string());
+
+    let script = lines.join("\n");
+    let encoded = encode_powershell_command(&script);
+    let run = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .output()
+    });
+    let output = match tokio::time::timeout(Duration::from_secs(15), run).await {
+        Ok(Ok(Ok(o))) => o,
+        Ok(Ok(Err(e))) => return Err(format!("无法执行自动填表命令：{}", e)),
+        Ok(Err(e)) => return Err(format!("自动填表任务异常：{}", e)),
+        Err(_) => return Err("自动填表超时（15 秒），已取消。请改用“复制邮箱/复制密码”手动粘贴。".to_string()),
+    };
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("自动填表失败：{}", err.trim()));
+    }
+    Ok("已填入注册页，请检查后继续人工验证并提交。".to_string())
 }
 
 #[tauri::command]
@@ -521,6 +887,31 @@ fn get_account_token(app: AppHandle, id: String) -> Result<String, String> {
         .unwrap_or_default();
     let account = accounts.iter().find(|a| a.id == id).ok_or("Account not found")?;
     decrypt_token(&account.token_encrypted)
+}
+
+/// 编辑态读取账户密钥与登录密码明文；列表等非编辑态不调用。
+#[derive(Serialize)]
+struct AccountSecrets {
+    token: String,
+    password: String,
+}
+
+#[tauri::command]
+fn get_account_secrets(app: AppHandle, id: String) -> Result<AccountSecrets, String> {
+    let store = get_store(&app)?;
+    let accounts: Vec<Account> = store
+        .get("accounts")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let account = accounts.iter().find(|a| a.id == id).ok_or("Account not found")?;
+    Ok(AccountSecrets {
+        token: decrypt_token(&account.token_encrypted)?,
+        password: account
+            .password_encrypted
+            .as_ref()
+            .and_then(|enc| decrypt_token(enc).ok())
+            .unwrap_or_default(),
+    })
 }
 
 #[tauri::command]
@@ -667,6 +1058,402 @@ fn show_main_window(app: AppHandle) -> Result<(), String> {
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 从最小化状态恢复主窗口并聚焦（自动填表用：粘贴后把应用带回前台）。
+#[tauri::command]
+fn restore_main_window(app: AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("Main window not found")?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ===== 内嵌注册助手（DOM 填充 + Turnstile 状态检测 + 自动提交）=====
+// 借鉴浏览器扩展 content script 的做法，但在 Tauri WebviewWindow 内运行：
+// 用原生 value setter + 事件派发填充表单（兼容 React/Vue），
+// 只检测验证 token 是否生成，绝不破解人机验证；交互式验证仍需用户手动点击。
+const SIGNUP_WINDOW_LABEL: &str = "cf-signup";
+const SIGNUP_URL: &str = "https://dash.cloudflare.com/sign-up";
+
+/// 记录内嵌注册窗口的页面加载情况，用于诊断"窗口空白"问题。
+#[derive(Clone, Default, Serialize)]
+struct SignupLoadState {
+    url: String,
+    last_event: String,
+    error: String,
+}
+
+static SIGNUP_LOAD_STATE: OnceLock<Mutex<SignupLoadState>> = OnceLock::new();
+
+fn signup_load_state() -> &'static Mutex<SignupLoadState> {
+    SIGNUP_LOAD_STATE.get_or_init(|| Mutex::new(SignupLoadState::default()))
+}
+
+/// 打开/聚焦内嵌注册窗口。已存在则直接聚焦，不重复创建。
+#[tauri::command]
+fn open_signup_window(app: AppHandle) -> Result<String, String> {
+    if let Some(win) = app.get_webview_window(SIGNUP_WINDOW_LABEL) {
+        win.show().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
+        let current = win.url().map(|u| u.to_string()).unwrap_or_default();
+        // 再点一次"打开注册窗口"即可自愈空白页，无需额外按钮。
+        if current == "about:blank" || current.is_empty() {
+            win.navigate(SIGNUP_URL.parse::<tauri::Url>().map_err(|e| e.to_string())?)
+                .map_err(|e| format!("重新加载注册页失败: {}", e))?;
+            return Ok("注册窗口此前停在空白页，已重新加载注册页".to_string());
+        }
+        return Ok(format!("注册窗口已存在（当前地址：{}）", current));
+    }
+    let url = WebviewUrl::External(
+        SIGNUP_URL
+            .parse()
+            .map_err(|e| format!("注册页 URL 无效: {}", e))?,
+    );
+    if let Ok(mut st) = signup_load_state().lock() {
+        st.url = SIGNUP_URL.to_string();
+        st.last_event = "创建窗口".to_string();
+        st.error.clear();
+    }
+    let _win = WebviewWindowBuilder::new(&app, SIGNUP_WINDOW_LABEL, url)
+        .title("Cloudflare 注册助手")
+        .inner_size(1180.0, 820.0)
+        .center()
+        .resizable(true)
+        .on_page_load(|_win, payload| {
+            if let Ok(mut st) = signup_load_state().lock() {
+                st.url = payload.url().to_string();
+                st.last_event = format!("{:?}", payload.event());
+            }
+        })
+        .build()
+        .map_err(|e| format!("创建注册窗口失败: {}", e))?;
+    Ok("已打开注册窗口，页面加载后可点“自动填充并验证”".to_string())
+}
+
+/// 等待注册页真正渲染出表单，避免页面尚未加载完成时注入导致"静默不生效"。
+/// 返回 "READY"（邮箱+密码框都在）/ "EMAIL_ONLY"（仅邮箱框，密码可能在下一步）。
+const SIGNUP_READY_JS: &str = r#"
+(function () {
+  var email = document.querySelector("input[type='email'], input[name='email'], input[name='username'], input[id='email'], input[autocomplete='email']");
+  var pw = document.querySelector("input[type='password'], input[name='password'], input[id='password'], input[autocomplete='new-password']");
+  if (email && pw) return "READY";
+  if (email) return "EMAIL_ONLY";
+  return "LOADING";
+})()
+"#;
+
+/// 统一的 eval_with_callback 封装：结果回传放到 blocking 线程，不阻塞 Tauri UI 线程。
+async fn eval_signup_js(win: WebviewWindow, js: String) -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    win.eval_with_callback(js, move |result| {
+        let _ = tx.send(result);
+    })
+    .map_err(|e| format!("注入脚本失败: {}", e))?;
+    match tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(8))),
+    )
+    .await
+    {
+        Ok(Ok(Ok(v))) => Ok(v),
+        _ => Err("脚本结果回传超时。请确认注册页面已加载完成后重试。".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn wait_for_signup_form(app: AppHandle) -> Result<String, String> {
+    let win = app
+        .get_webview_window(SIGNUP_WINDOW_LABEL)
+        .ok_or_else(|| "注册窗口未打开，请先点“打开官网注册”".to_string())?;
+    let mut last = "LOADING".to_string();
+    let mut retries = 0;
+    for _ in 0..60 {
+        let current = win.url().map(|u| u.to_string()).unwrap_or_default();
+        // WebView2 偶尔创建后停在 about:blank，主动重新导航，避免一直空白。
+        if (current == "about:blank" || current.is_empty()) && retries < 2 {
+            retries += 1;
+            if let Ok(target) = SIGNUP_URL.parse::<tauri::Url>() {
+                let _ = win.navigate(target);
+            }
+            sleep(Duration::from_millis(800)).await;
+            continue;
+        }
+        if let Ok(v) = eval_signup_js(win.clone(), SIGNUP_READY_JS.to_string()).await {
+            last = v.trim_matches('"').to_string();
+            if last == "READY" || last == "EMAIL_ONLY" {
+                return Ok(last);
+            }
+        }
+        // 页面导航期间 ExecuteScript 会失败，重试即可，不把瞬时错误抛给前端。
+        sleep(Duration::from_millis(500)).await;
+    }
+    let current = win.url().map(|u| u.to_string()).unwrap_or_default();
+    let st_last = signup_load_state()
+        .lock()
+        .map(|s| s.last_event.clone())
+        .unwrap_or_default();
+    Err(format!(
+        "注册页表单未在 30 秒内加载完成（状态：{}，当前地址：{}，加载事件：{}）。可点“打开注册窗口”重试，或检查网络。",
+        last, current, st_last
+    ))
+}
+
+/// 查询注册窗口的真实地址和加载事件，供前端诊断空白页。
+#[tauri::command]
+async fn get_signup_window_status(app: AppHandle) -> Result<serde_json::Value, String> {
+    let win = app.get_webview_window(SIGNUP_WINDOW_LABEL);
+    let current_url = win
+        .as_ref()
+        .and_then(|w| w.url().ok())
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    let st = signup_load_state().lock().map_err(|e| e.to_string())?.clone();
+    let ready = match &win {
+        Some(w) => eval_signup_js(w.clone(), SIGNUP_READY_JS.to_string())
+            .await
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string(),
+        None => "NO_WINDOW".to_string(),
+    };
+    Ok(serde_json::json!({
+        "exists": win.is_some(),
+        "url": current_url,
+        "ready": ready,
+        "last_event": st.last_event,
+        "error": st.error,
+    }))
+}
+
+/// 手动重新导航到注册页（窗口空白时的重试入口）。
+#[tauri::command]
+async fn retry_signup_window(app: AppHandle) -> Result<String, String> {
+    let win = app
+        .get_webview_window(SIGNUP_WINDOW_LABEL)
+        .ok_or_else(|| "注册窗口未打开，请先点“打开官网注册”".to_string())?;
+    win.navigate(SIGNUP_URL.parse::<tauri::Url>().map_err(|e| e.to_string())?)
+        .map_err(|e| format!("重新加载注册页失败: {}", e))?;
+    if let Ok(mut st) = signup_load_state().lock() {
+        st.error.clear();
+        st.last_event = "手动重新加载".to_string();
+    }
+    Ok("已重新加载注册页".to_string())
+}
+
+/// 检测验证是否已通过（token 字段有值）。返回 "SOLVED" / "PENDING" / "NO_CAPTCHA"。
+const SIGNUP_CHECK_JS: &str = r#"
+(function () {
+  var token = document.querySelector(
+    "input[name='cf-turnstile-response'], input[name='cf-captcha-response'], input[name='turnstile-response'], textarea[name='cf-turnstile-response']"
+  );
+  if (token && token.value && token.value.length > 0) return "SOLVED";
+  var g = document.querySelector("textarea[name='g-recaptcha-response']");
+  if (g && g.value && g.value.length > 0) return "SOLVED";
+  var cap = document.querySelector(".cf-turnstile, .g-recaptcha, .h-captcha, iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']");
+  return cap ? "PENDING" : "NO_CAPTCHA";
+})()
+"#;
+
+/// 填充注册表单（不提交）。返回填充结果 JSON 字符串。
+/// 参数用 serde_json 序列化为 JS 字面量，避免注入/转义问题。
+fn build_signup_fill_js(email: &str, password: &str) -> String {
+    let email_js = serde_json::to_string(email).unwrap_or_else(|_| "\"\"".to_string());
+    let pw_js = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"
+(function () {{
+  var EMAIL = {email};
+  var PASSWORD = {pw};
+  function setInputValue(el, value) {{
+    var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (setter && setter.set) setter.set.call(el, value); else el.value = value;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
+    el.dispatchEvent(new KeyboardEvent('keydown', {{ bubbles: true }}));
+    el.dispatchEvent(new KeyboardEvent('keyup', {{ bubbles: true }}));
+  }}
+  function findInput(selectors) {{
+    for (var i = 0; i < selectors.length; i++) {{
+      var el = document.querySelector(selectors[i]);
+      if (el) return el;
+    }}
+    return null;
+  }}
+  var emailSelectors = [
+    "input[type='email']", "input[name='email']", "input[name='username']",
+    "input[id='email']", "input[placeholder*='邮箱']", "input[placeholder*='email']",
+    "input[autocomplete='email']"
+  ];
+  var pwSelectors = [
+    "input[type='password']", "input[name='password']", "input[id='password']",
+    "input[placeholder*='密码']", "input[placeholder*='password']",
+    "input[autocomplete='new-password']"
+  ];
+  var emailInput = findInput(emailSelectors);
+  var pwInput = findInput(pwSelectors);
+  if (emailInput) setInputValue(emailInput, EMAIL);
+  if (pwInput) setInputValue(pwInput, PASSWORD);
+  // Only tick agreement/terms checkboxes. Never touch captcha or "remember me" options.
+  var checked = 0;
+  document.querySelectorAll("input[type='checkbox']").forEach(function (cb) {{
+    if (cb.checked || cb.closest('.cf-turnstile, .g-recaptcha, .h-captcha')) return;
+    var label = cb.closest('label');
+    var text = ((label ? label.textContent : (cb.parentElement ? cb.parentElement.textContent : '')) || '').trim();
+    if (/agree|accept|terms|service|privacy|policy|协议|条款|同意/i.test(text)) {{
+      cb.checked = true;
+      cb.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      checked++;
+    }}
+  }});
+  return JSON.stringify({{
+    email: !!emailInput, password: !!pwInput, checked: checked, url: location.href
+  }});
+}})()
+"#,
+        email = email_js,
+        pw = pw_js,
+    )
+}
+
+/// 在注册窗口填充表单。返回填充结果（前端据此提示）。
+#[tauri::command]
+async fn fill_signup_window(app: AppHandle, email: String, password: String) -> Result<String, String> {
+    let win = app
+        .get_webview_window(SIGNUP_WINDOW_LABEL)
+        .ok_or_else(|| "注册窗口未打开，请先点“打开官网注册”".to_string())?;
+    let js = build_signup_fill_js(&email, &password);
+    eval_signup_js(win, js).await
+}
+
+/// 检测注册页验证状态：SOLVED（token 已生成）/ PENDING（需人工点验证）/ NO_CAPTCHA（无验证组件）。
+#[tauri::command]
+async fn check_signup_captcha(app: AppHandle) -> Result<String, String> {
+    let win = app
+        .get_webview_window(SIGNUP_WINDOW_LABEL)
+        .ok_or_else(|| "注册窗口未打开".to_string())?;
+    let v = eval_signup_js(win, SIGNUP_CHECK_JS.to_string()).await?;
+    Ok(v.trim_matches('"').to_string())
+}
+
+/// 验证通过后自动点击注册/提交按钮（不破解验证，仅在 token 已生成时调用）。
+#[tauri::command]
+async fn submit_signup_form(app: AppHandle) -> Result<String, String> {
+    let win = app
+        .get_webview_window(SIGNUP_WINDOW_LABEL)
+        .ok_or_else(|| "注册窗口未打开".to_string())?;
+    let js = r#"
+(function () {
+  // Exclude "Continue with Google/Apple/GitHub": clicking those starts social login.
+  var social = /with\s*(google|apple|github)|google|apple|github/i;
+  var action = /创\s*建|注\s*册|sign\s*up|create\s*account|continue|继续/i;
+  var btns = Array.from(document.querySelectorAll("button, input[type='submit']"));
+  var candidates = btns.filter(function (b) {
+    var t = (b.textContent || b.value || "").trim();
+    return t && action.test(t) && !social.test(t);
+  });
+  // Social buttons usually appear above the email form, so prefer the last match.
+  var btn = candidates[candidates.length - 1]
+    || document.querySelector("button[type='submit'], input[type='submit']");
+  if (!btn) return "NO_BUTTON";
+  if (btn.disabled) return "BUTTON_DISABLED";
+  btn.click();
+  return "CLICKED";
+})()
+"#;
+    let v = eval_signup_js(win, js.to_string()).await?;
+    Ok(v.trim_matches('"').to_string())
+}
+
+// ===== 真实浏览器控制（CDP）：替代内嵌 WebView2 窗口 =====
+// 内嵌 WebView2 在部分环境会白屏/卡死。改为启动一个带调试端口的独立
+// Edge/Chrome 实例，前端通过 WebSocket + Runtime.evaluate 直接操作真实页面，
+// 页面渲染完全交给浏览器，不依赖 Tauri 窗口。
+const CDP_PORT: u16 = 9333;
+
+/// 启动带调试端口的独立浏览器实例并打开注册页。
+/// 使用独立 user-data-dir，不干扰用户日常浏览器配置。
+#[tauri::command]
+async fn launch_browser_assistant(app: AppHandle) -> Result<String, String> {
+    let profile = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {}", e))?
+        .join("browser-assistant");
+    let dir = profile.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$dir = '{dir}'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$pf86 = ${{env:ProgramFiles(x86)}}
+$pf = $env:ProgramFiles
+$la = $env:LOCALAPPDATA
+$paths = @(
+  "$pf86\Microsoft\Edge\Application\msedge.exe",
+  "$pf\Microsoft\Edge\Application\msedge.exe",
+  "$la\Microsoft\Edge\Application\msedge.exe",
+  "$pf\Google\Chrome\Application\chrome.exe",
+  "$pf86\Google\Chrome\Application\chrome.exe",
+  "$la\Google\Chrome\Application\chrome.exe"
+)
+$exe = $paths | Where-Object {{ Test-Path $_ }} | Select-Object -First 1
+if (-not $exe) {{ throw 'NO_BROWSER' }}
+Start-Process -FilePath $exe -ArgumentList @(
+  '--remote-debugging-port={port}',
+  '--remote-allow-origins=*',
+  "--user-data-dir=$dir",
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--new-window',
+  'https://dash.cloudflare.com/sign-up'
+)
+'OK: ' + $exe
+"#,
+        dir = dir,
+        port = CDP_PORT,
+    );
+    let encoded = encode_powershell_command(&ps);
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("启动浏览器失败: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).to_string();
+        if err.contains("NO_BROWSER") {
+            return Err("未找到 Edge 或 Chrome 浏览器，请先安装其一。".to_string());
+        }
+        return Err(format!("启动浏览器失败: {}", err));
+    }
+    // 等待调试端口就绪（首次启动可能需要几秒）
+    for _ in 0..40 {
+        if let Ok(resp) = reqwest::get(format!("http://127.0.0.1:{}/json/version", CDP_PORT)).await {
+            if resp.status().is_success() {
+                return Ok("已启动注册浏览器，正在打开 Cloudflare 注册页".to_string());
+            }
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    Err("浏览器已启动，但控制通道未在 20 秒内就绪，请重试。".to_string())
+}
+
+/// 代理 CDP 标签列表，避开前端跨域限制。
+#[tauri::command]
+async fn browser_get_targets() -> Result<serde_json::Value, String> {
+    let url = format!("http://127.0.0.1:{}/json/list", CDP_PORT);
+    let resp = reqwest::get(&url)
+        .await
+        .map_err(|e| format!("无法连接浏览器控制通道: {}", e))?;
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

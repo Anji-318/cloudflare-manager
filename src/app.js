@@ -679,15 +679,17 @@
       },
       global_key: {
         keyLabel: 'Global API Key',
-        keyPlaceholder: '输入 Cloudflare Global API Key（37 位十六进制）',
+        keyPlaceholder: '输入 Cloudflare Global API Key（cf_ 开头）',
         emailLabel: '登录邮箱（必填）',
         emailPlaceholder: 'your@email.com（Cloudflare 登录邮箱）',
         desc: 'Global API Key 需配合 Cloudflare 登录邮箱使用，请求会以 X-Auth-Email + X-Auth-Key 头发送。'
       }
     };
 
+    // Cloudflare 新版 Global API Key 为 cf_ 开头的 49 位字母数字；旧版为 37 位十六进制。
     function isGlobalKeyShape(value) {
-      return /^[0-9a-fA-F]{37}$/.test((value || '').trim());
+      const v = String(value || '').trim();
+      return /^cf_[A-Za-z0-9]{32,64}$/.test(v) || /^[0-9a-fA-F]{37}$/.test(v);
     }
 
     function applyAuthTypeUI(scope, type) {
@@ -789,10 +791,10 @@
         return;
       }
       if (authType === 'token' && isGlobalKeyShape(token)) {
-        // 37 位十六进制是 Global API Key 的格式，自动纠正，避免再撞 6003/6111 错误
+        // cf_ 开头或旧版 37 位十六进制均为 Global API Key，自动纠正，避免再撞 6003/6111 错误
         appState.newAuthType = 'global_key';
         applyAuthTypeUI('add', 'global_key');
-        alert('检测到该密钥是 Global API Key 格式（37 位十六进制），已自动切换认证方式。请补充 Cloudflare 登录邮箱后再保存。');
+        alert('检测到该密钥是 Global API Key 格式，已自动切换认证方式。请补充 Cloudflare 登录邮箱后再保存。');
         return;
       }
       
@@ -841,6 +843,328 @@
       }
     }
 
+    // ===== 注册向导（半自动注册）=====
+    // 边界：只备料、开官网、入库；填表、真人验证、邮箱验证、提交均由用户在系统浏览器手动完成。
+    const SIGNUP_URL = 'https://dash.cloudflare.com/sign-up';
+    const API_KEYS_URL = 'https://dash.cloudflare.com/profile/api-tokens';
+    let signupDrafts = [];
+
+    function signupEscapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function signupOpenExternal(url) {
+      if (window.__TAURI__ && window.__TAURI__.shell && window.__TAURI__.shell.open) {
+        window.__TAURI__.shell.open(url).catch(err => console.error('Failed to open link:', err));
+      } else {
+        window.open(url, '_blank');
+      }
+    }
+
+    // 顶部“注册账号”：恢复为系统浏览器手动注册
+    window.signupOpenManual = function () { signupOpenExternal(SIGNUP_URL); };
+
+    // 邮箱格式校验（与后端 is_valid_email 保持一致）
+    function isValidEmail(s) {
+      const parts = String(s || '').trim().split('@');
+      if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
+      const domain = parts[1];
+      if (!domain.includes('.') || domain.startsWith('.') || domain.endsWith('.')) return false;
+      return !/\s/.test(String(s));
+    }
+
+    // 剪贴板里的密码自动清理：写入敏感文本后 N 秒清空（如果内容未变）
+    let clipboardClearTimer = null;
+    async function signupScheduleClipboardClear(text, delayMs = 15000) {
+      try {
+        if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+        clipboardClearTimer = setTimeout(async () => {
+          try {
+            const cur = await navigator.clipboard.readText();
+            if (cur === text) await navigator.clipboard.writeText('');
+          } catch (e) { /* 读剪贴板可能无权限，忽略 */ }
+          clipboardClearTimer = null;
+        }, delayMs);
+      } catch (e) { /* ignore */ }
+    }
+
+    // 批量导入邮箱：一行一个，后端自动生成密码并跳过重复项
+    async function signupBatchImport() {
+      const input = document.getElementById('su-emails');
+      const raw = (input?.value || '');
+      const emails = raw.split(/[\r\n,;，；]+/).map(s => s.trim()).filter(Boolean);
+      if (!emails.length) {
+        alert('请先在批量导入框中粘贴邮箱（每行一个，或用逗号/分号分隔）');
+        return;
+      }
+      try {
+        const result = await callBackend('batch_save_signup_drafts', { emails });
+        if (input) input.value = '';
+        await loadSignupDrafts();
+        let msg = '批量导入完成：新增 ' + result.added + ' 个。';
+        if (result.skipped && result.skipped.length) {
+          msg += ' 跳过 ' + result.skipped.length + ' 个：' + result.skipped.slice(0, 5).join('、');
+          if (result.skipped.length > 5) msg += ' 等';
+        }
+        setSignupStatus(msg);
+      } catch (e) {
+        alert('批量导入失败：' + e);
+      }
+    }
+    window.signupBatchImport = signupBatchImport;
+
+    function d_status(id) {
+      const d = signupFindDraft(id);
+      return d ? d.status : '';
+    }
+
+    async function signupCopyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (e) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+        document.body.removeChild(ta);
+        return ok;
+      }
+    }
+
+    function setSignupStatus(msg) {
+      const el = document.getElementById('signup-status-text');
+      if (el) el.textContent = msg;
+    }
+
+    async function openSignupWizard() {
+      document.getElementById('modal-signup').classList.remove('hidden');
+      // 同时刷新账户库，供"已在账户库"去重校验使用
+      try { appState.accounts = await callBackend('list_accounts'); } catch (e) { /* ignore */ }
+      await loadSignupDrafts();
+      setSignupStatus('流程：备料入队 → 打开官网注册（手动填写）→ 人工完成验证 → 粘贴 Key 入库。');
+    }
+    window.openSignupWizard = openSignupWizard;
+
+    function closeSignupWizard() {
+      document.getElementById('modal-signup').classList.add('hidden');
+    }
+    window.closeSignupWizard = closeSignupWizard;
+
+    function signupTogglePassword() {
+      const input = document.getElementById('su-password');
+      if (input) input.type = input.type === 'password' ? 'text' : 'password';
+    }
+    window.signupTogglePassword = signupTogglePassword;
+
+    async function signupGeneratePassword() {
+      try {
+        const pw = await callBackend('generate_signup_password');
+        document.getElementById('su-password').value = pw;
+        setSignupStatus('已生成 20 位密码，填好邮箱后点“加入队列”保存（密码在本地加密存储）。');
+      } catch (e) {
+        alert('生成密码失败：' + e);
+      }
+    }
+    window.signupGeneratePassword = signupGeneratePassword;
+
+    async function signupAddDraft() {
+      const email = document.getElementById('su-email').value.trim();
+      const password = document.getElementById('su-password').value;
+      if (!email || !password) {
+        alert('邮箱和密码不能为空（密码可点“生成 20 位密码”自动生成）');
+        return;
+      }
+      if (!isValidEmail(email)) {
+        alert('邮箱格式不正确，请检查（例如：name@example.com）');
+        return;
+      }
+      try {
+        await callBackend('save_signup_draft', { email, password });
+        document.getElementById('su-email').value = '';
+        document.getElementById('su-password').value = '';
+        document.getElementById('su-password').type = 'password';
+        await loadSignupDrafts();
+        setSignupStatus('已加入队列：' + email + '。在下方点该项的“打开官网注册”开始注册。');
+      } catch (e) {
+        alert('保存到队列失败：' + e);
+      }
+    }
+    window.signupAddDraft = signupAddDraft;
+
+    async function loadSignupDrafts() {
+      try {
+        signupDrafts = await callBackend('list_signup_drafts');
+      } catch (e) {
+        signupDrafts = [];
+        console.error('loadSignupDrafts failed:', e);
+      }
+      renderSignupDrafts();
+    }
+
+    function signupStatusLabel(status) {
+      return { pending: '待注册', opened: '注册中 · 待完成验证', key_pending: '待粘贴 Key', done: '已入库' }[status] || status;
+    }
+
+    function renderSignupDrafts() {
+      const box = document.getElementById('signup-queue');
+      if (!box) return;
+      if (!signupDrafts.length) {
+        box.innerHTML = '<p class="text-sm text-slate-500">队列为空。先在上方备料区添加一个待注册账号。</p>';
+        return;
+      }
+      const btn = 'px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors';
+      const btnPrimary = 'px-3 py-1.5 rounded-lg bg-cf-blue/10 text-cf-blue text-xs font-medium hover:bg-cf-blue/20 transition-colors';
+      const btnAuto = 'px-3 py-1.5 rounded-lg bg-green-500/10 text-green-600 dark:text-green-400 text-xs font-medium hover:bg-green-500/20 transition-colors';
+      box.innerHTML = signupDrafts.map(d => {
+        const email = signupEscapeHtml(d.email);
+        const done = d.status === 'done';
+        const badgeCls = done
+          ? 'bg-green-500/10 text-green-500'
+          : (d.status === 'pending' ? 'bg-slate-200 dark:bg-slate-700 text-slate-500' : 'bg-amber-500/10 text-amber-500');
+        const keyRow = done
+          ? '<p class="text-xs text-green-500">已保存到账户列表，可在账户管理中切换使用。</p>'
+          : '<div class="flex gap-2">'
+            + '<input id="su-key-' + d.id + '" type="password" autocomplete="off" placeholder="粘贴 Global API Key（cf_ 开头）" class="flex-1 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange">'
+            + '<button onclick="signupComplete(\'' + d.id + '\')" class="px-4 py-2 rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-xs font-medium transition-colors whitespace-nowrap">验证并入库</button>'
+            + '</div>'
+            + '<p class="text-xs text-slate-500">完成验证后到“我的个人资料 → API 令牌”查看 Global API Key 粘贴回来。</p>';
+        const actionRow = done ? '' :
+          '<div class="flex flex-wrap gap-2">'
+          + '<button onclick="signupOpenSignup(\'' + d.id + '\')" class="' + btnPrimary + '">1. 打开官网注册（手动填写）</button>'
+          + '<button onclick="signupOpenApiKeys(\'' + d.id + '\')" class="' + btn + '">打开 API 令牌页</button>'
+          + '<button onclick="signupCopyEmail(\'' + d.id + '\')" class="' + btn + '">复制邮箱</button>'
+          + '<button onclick="signupCopyPassword(\'' + d.id + '\')" class="' + btn + '">复制密码</button>'
+          + '<button onclick="signupDelete(\'' + d.id + '\')" class="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900 text-xs text-red-500 hover:bg-red-500/10 transition-colors">删除</button>'
+          + '</div>';
+        return '<div class="p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">'
+          + '<div class="flex items-center justify-between gap-3">'
+          + '<span class="text-sm font-medium truncate">' + email + '</span>'
+          + '<span class="px-2 py-0.5 rounded-full text-xs whitespace-nowrap ' + badgeCls + '">' + signupStatusLabel(d.status) + '</span>'
+          + '</div>'
+          + actionRow
+          + keyRow
+          + '</div>';
+      }).join('');
+    }
+
+    function signupFindDraft(id) {
+      return signupDrafts.find(d => d.id === id);
+    }
+
+    async function signupCopyEmail(id) {
+      const d = signupFindDraft(id);
+      if (!d) return;
+      if (await signupCopyText(d.email)) setSignupStatus('已复制邮箱：' + d.email);
+    }
+    window.signupCopyEmail = signupCopyEmail;
+
+    async function signupCopyPassword(id) {
+      const d = signupFindDraft(id);
+      if (!d) return;
+      try {
+        const pw = await callBackend('get_signup_draft_password', { id });
+        if (await signupCopyText(pw)) setSignupStatus('已复制 ' + d.email + ' 的密码，去官网注册页粘贴。');
+      } catch (e) {
+        alert('读取密码失败：' + e);
+      }
+    }
+    window.signupCopyPassword = signupCopyPassword;
+
+    async function signupSetStatus(id, status) {
+      try {
+        await callBackend('set_signup_draft_status', { id, status });
+        const d = signupFindDraft(id);
+        if (d) d.status = status;
+        renderSignupDrafts();
+      } catch (e) {
+        console.error('set_signup_draft_status failed:', e);
+      }
+    }
+
+    async function signupOpenSignup(id) {
+      const d = signupFindDraft(id);
+      if (!d) return;
+      signupOpenExternal(SIGNUP_URL);
+      if (d.status === 'pending') await signupSetStatus(id, 'opened');
+      setSignupStatus('已用系统浏览器打开 Cloudflare 注册页。请手动填写邮箱和密码（可点“复制邮箱/密码”），完成验证后回来粘贴 Global API Key 入库。');
+    }
+    window.signupOpenSignup = signupOpenSignup;
+
+    async function signupOpenApiKeys(id) {
+      const d = signupFindDraft(id);
+      if (!d) return;
+      signupOpenExternal(API_KEYS_URL);
+      if (d.status === 'opened') await signupSetStatus(id, 'key_pending');
+      setSignupStatus('已打开 API 令牌页：先用当前账号密码登录（如页面要求），查看 Global API Key 后粘贴到下方输入框。');
+    }
+    window.signupOpenApiKeys = signupOpenApiKeys;
+
+    async function signupComplete(id) {
+      const d = signupFindDraft(id);
+      if (!d) return;
+      const input = document.getElementById('su-key-' + id);
+      // 去掉复制时可能带入的换行/空格。格式不在前端猜测——与"添加账户"流程一致，
+      // 直接交给 Cloudflare 接口实测（validate_credential），避免误拦新版密钥。
+      const key = (input?.value || '').replace(/\s+/g, '').trim();
+      if (!key) {
+        alert('请先粘贴 Global API Key');
+        return;
+      }
+      try {
+        // 入库前再查一次账户库，避免重复入库
+        const exists = (appState.accounts || []).some(a => (a.email || '').toLowerCase() === d.email.toLowerCase());
+        if (exists) {
+          alert('账户 ' + d.email + ' 已在账户库中，无需重复入库。可直接从队列删除该草稿。');
+          return;
+        }
+        // 把队列里为该邮箱生成的登录密码一并持久化到账户
+        let password = '';
+        try { password = await callBackend('get_signup_draft_password', { id }); } catch (e) { /* 取不到则留空 */ }
+        const credential = { auth_type: 'global_key', email: d.email, secret: key, password };
+        const result = await callBackend('validate_credential', { credential });
+        if (!result.success) {
+          alert('Global API Key 验证失败：' + (result.errors?.[0]?.message || '未知错误'));
+          return;
+        }
+        const randSuffix = Math.random().toString(16).slice(2, 8);
+        const account = {
+          id: 'acc_' + Date.now() + '_' + randSuffix,
+          name: d.email,
+          email: d.email,
+          token_encrypted: '',
+          auth_type: 'global_key',
+          avatar: null
+        };
+        await callBackend('save_account', { account, credential });
+        await signupSetStatus(id, 'done');
+        await loadAccounts();
+        const next = signupDrafts.find(x => x.status === 'pending' || x.status === 'opened');
+        setSignupStatus('已入库：' + d.email + (next ? '。下一个待注册：' + next.email : '。队列已全部完成。'));
+      } catch (e) {
+        alert('入库失败：' + e);
+      }
+    }
+    window.signupComplete = signupComplete;
+
+    async function signupDelete(id) {
+      const d = signupFindDraft(id);
+      if (!d) return;
+      if (!confirm('从队列中删除 ' + d.email + '？（已入库的账户不受影响）')) return;
+      try {
+        await callBackend('delete_signup_draft', { id });
+        await loadSignupDrafts();
+        setSignupStatus('已从队列删除：' + d.email);
+      } catch (e) {
+        alert('删除失败：' + e);
+      }
+    }
+    window.signupDelete = signupDelete;
+
     async function loadAccounts() {
       try {
         appState.accounts = await callBackend('list_accounts');
@@ -862,13 +1186,21 @@
       }
     }
 
-    function openEditAccount(id) {
+    async function openEditAccount(id) {
       const account = appState.accounts.find(a => a.id === id);
       if (!account) return;
+      let secrets = { token: '', password: '' };
+      try { secrets = await callBackend('get_account_secrets', { id }); }
+      catch (e) { alert('读取账户密钥失败：' + e); return; }
+      appState.editSecrets = secrets;
       document.getElementById('edit-acc-id').value = account.id;
       document.getElementById('edit-acc-name').value = account.name || '';
       document.getElementById('edit-acc-email').value = account.email || '';
-      document.getElementById('edit-acc-token').value = '';
+      // 编辑态显示明文，可直接修改；关闭弹窗时清空
+      const tokenInput = document.getElementById('edit-acc-token');
+      const pwInput = document.getElementById('edit-acc-password');
+      if (tokenInput) { tokenInput.value = secrets.token || ''; tokenInput.type = 'text'; }
+      if (pwInput) { pwInput.value = secrets.password || ''; pwInput.type = 'text'; }
       resetEditTokenVisibility();
       resetAvatarPicker('edit-acc', account);
       appState.editAuthType = account.auth_type || 'token';
@@ -879,9 +1211,19 @@
 
     function closeEditAccount() {
       document.getElementById('modal-edit-account').classList.add('hidden');
-      resetEditTokenVisibility();
+      const tokenInput = document.getElementById('edit-acc-token');
+      const pwInput = document.getElementById('edit-acc-password');
+      if (tokenInput) { tokenInput.value = ''; tokenInput.type = 'password'; }
+      if (pwInput) { pwInput.value = ''; pwInput.type = 'password'; }
+      appState.editSecrets = null;
     }
     window.closeEditAccount = closeEditAccount;
+
+    function toggleEditPasswordVisibility() {
+      const input = document.getElementById('edit-acc-password');
+      if (input) input.type = input.type === 'password' ? 'text' : 'password';
+    }
+    window.toggleEditPasswordVisibility = toggleEditPasswordVisibility;
 
     function toggleEditTokenVisibility() {
       const input = document.getElementById('edit-acc-token');
@@ -900,7 +1242,7 @@
     function resetEditTokenVisibility() {
       const input = document.getElementById('edit-acc-token');
       const icon = document.getElementById('edit-token-toggle-icon');
-      if (input) input.type = 'password';
+      if (input) input.type = 'text';
       if (icon) {
         icon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path>';
       }
@@ -911,6 +1253,7 @@
       const name = document.getElementById('edit-acc-name').value.trim();
       const email = document.getElementById('edit-acc-email').value.trim();
       const newToken = document.getElementById('edit-acc-token').value.trim();
+      const newPassword = document.getElementById('edit-acc-password')?.value.trim() || '';
       const authType = appState.editAuthType || 'token';
       const authLabel = authType === 'global_key' ? 'Global API Key' : 'API Token';
 
@@ -929,9 +1272,8 @@
         return;
       }
 
-      let token = newToken;
-
-      // 如果密钥留空，保留原密钥
+      // 输入框已预填当前明文；清空则沿用编辑前读取的原值
+      let token = newToken || (appState.editSecrets?.token || '');
       if (!token) {
         try {
           token = await callBackend('get_account_token', { id });
@@ -941,7 +1283,12 @@
         }
       }
 
-      const credential = { auth_type: authType, email, secret: token };
+      const credential = {
+        auth_type: authType,
+        email,
+        secret: token,
+        password: newPassword || (appState.editSecrets?.password || '')
+      };
 
       // 无论是否更换密钥都重新校验，确保切换认证方式后仍可用
       try {
@@ -962,7 +1309,8 @@
         account_id: account.account_id || null,
         auth_type: authType,
         token_encrypted: account.token_encrypted || '',
-        avatar: appState.editAvatar || null
+        avatar: appState.editAvatar || null,
+        password_encrypted: account.password_encrypted || ''
       };
 
       try {
@@ -1051,10 +1399,11 @@
               </td>
               <td class="px-5 py-4">
                 <div class="relative">
-                  <input type="password" id="inline-token-${acc.id}" value="" placeholder="留空则不修改" class="w-40 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange pr-7">
+                  <input type="text" id="inline-token-${acc.id}" value="${escapeHtml((appState.inlineSecrets?.[acc.id]?.token) || '')}" placeholder="当前密钥（可编辑）" class="w-40 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange pr-7">
                   <button type="button" onclick="toggleInlineToken('${acc.id}')" class="absolute right-1 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded text-slate-400 hover:text-slate-200">
                     <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
                   </button>
+                  <input type="text" id="inline-password-${acc.id}" value="${escapeHtml((appState.inlineSecrets?.[acc.id]?.password) || '')}" placeholder="登录密码（可编辑）" class="w-40 mt-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange">
                 </div>
               </td>
               <td class="px-5 py-4 text-slate-400">${zoneCountDisplay}</td>
@@ -1109,13 +1458,22 @@
     }
 
     // 行内编辑账户
-    function startInlineEdit(id) {
+    async function startInlineEdit(id) {
+      try {
+        if (!appState.inlineSecrets) appState.inlineSecrets = {};
+        appState.inlineSecrets[id] = await callBackend('get_account_secrets', { id });
+      } catch (e) {
+        alert('读取账户密钥失败：' + e);
+        return;
+      }
       appState.editingAccountId = id;
       renderAccounts();
     }
     window.startInlineEdit = startInlineEdit;
 
     function cancelInlineEdit() {
+      const id = appState.editingAccountId;
+      if (id && appState.inlineSecrets) delete appState.inlineSecrets[id];
       appState.editingAccountId = null;
       renderAccounts();
     }
@@ -1132,7 +1490,8 @@
       const name = document.getElementById(`inline-name-${id}`)?.value.trim();
       const email = document.getElementById(`inline-email-${id}`)?.value.trim() || '';
       const newToken = document.getElementById(`inline-token-${id}`)?.value.trim() || '';
-      
+      const newPassword = document.getElementById(`inline-password-${id}`)?.value.trim() || '';
+
       if (!name) {
         alert('账户名称不能为空');
         return;
@@ -1152,9 +1511,8 @@
         return;
       }
 
-      let token = newToken;
-
-      // 如果密钥留空，保留原密钥
+      // 输入框已预填当前明文；清空则沿用编辑前读取的原值
+      let token = newToken || (appState.inlineSecrets?.[id]?.token || '');
       if (!token) {
         try {
           token = await callBackend('get_account_token', { id });
@@ -1164,7 +1522,12 @@
         }
       }
 
-      const credential = { auth_type: authType, email, secret: token };
+      const credential = {
+        auth_type: authType,
+        email,
+        secret: token,
+        password: newPassword || (appState.inlineSecrets?.[id]?.password || '')
+      };
 
       // 换了密钥、或 Global API Key 换了邮箱，都需要重新校验
       if (newToken || (authType === 'global_key' && email !== (account.email || ''))) {
@@ -1187,7 +1550,8 @@
         account_id: account.account_id,
         auth_type: authType,
         token_encrypted: account.token_encrypted || '',
-        avatar: account.avatar || null
+        avatar: account.avatar || null,
+        password_encrypted: account.password_encrypted || ''
       };
 
       try {
@@ -1206,6 +1570,7 @@
           renderSidebarAvatar(savedAccount);
         }
         
+        if (appState.inlineSecrets) delete appState.inlineSecrets[id];
         appState.editingAccountId = null;
         await loadAccounts();
         alert('账户保存成功');
@@ -4578,7 +4943,7 @@
       applyBgSettings();
       syncBgSettingsUI();
 
-      // Global API Key 是 37 位十六进制，粘贴后自动切换认证方式，避免再触发 6003/6111 错误
+      // Global API Key（cf_ 开头或旧版十六进制）粘贴后自动切换认证方式，避免再触发 6003/6111 错误
       [['acc-token', 'add'], ['edit-acc-token', 'edit']].forEach(([id, scope]) => {
         const el = document.getElementById(id);
         if (!el) return;

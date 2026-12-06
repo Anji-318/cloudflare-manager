@@ -182,10 +182,10 @@
             <h1 class="text-2xl font-bold">仪表盘</h1>
             <p class="text-sm text-slate-500 mt-1">欢迎回来，今日所有账户运行正常</p>
           </div>
-          <button onclick="openAddAccount()" class="px-4 py-2 rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-sm font-medium transition-colors flex items-center gap-2 shadow-lg shadow-cf-orange/25">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
-            添加账户
-          </button>
+          <div class="flex items-center gap-2">
+            <button onclick="openSignupWizard()" class="h-9 w-28 px-4 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium transition-colors whitespace-nowrap">注册账号</button>
+            <button onclick="openAddAccount()" class="h-9 w-28 px-4 inline-flex items-center justify-center rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-sm font-medium transition-colors whitespace-nowrap shadow-lg shadow-cf-orange/25">+ 添加账户</button>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
@@ -250,7 +250,10 @@
             <h1 class="text-2xl font-bold">账户管理</h1>
             <p class="text-sm text-slate-500 mt-1">管理你的 Cloudflare API Token</p>
           </div>
-          <button onclick="openAddAccount()" class="px-4 py-2 rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-sm font-medium transition-colors shadow-lg shadow-cf-orange/25">+ 添加账户</button>
+          <div class="flex items-center gap-2">
+            <button onclick="openSignupWizard()" class="h-9 w-28 px-4 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium transition-colors whitespace-nowrap">注册账号</button>
+            <button onclick="openAddAccount()" class="h-9 w-28 px-4 inline-flex items-center justify-center rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-sm font-medium transition-colors whitespace-nowrap shadow-lg shadow-cf-orange/25">+ 添加账户</button>
+          </div>
         </div>
         <div class="glass rounded-2xl overflow-hidden">
           <table class="w-full text-sm">
@@ -964,7 +967,7 @@
             </div>
             <p id="acc-auth-desc" class="text-xs text-slate-500 mt-1.5">API Token 可精细控制权限范围，推荐优先使用。</p>
             <div id="acc-auth-warning" class="hidden mt-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-600 dark:text-amber-400">
-              Global API Key 拥有该账号的全部权限，安全性低于 API Token。请到 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="underline">我的个人资料 → API 令牌</a> 页查看「Global API Key」（37 位十六进制），并填写与该密钥对应的 Cloudflare 登录邮箱。
+              Global API Key 拥有该账号的全部权限，安全性低于 API Token。请到 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="underline">我的个人资料 → API 令牌</a> 页查看「Global API Key」（cf_ 开头的新格式），并填写与该密钥对应的 Cloudflare 登录邮箱。
             </div>
           </div>
           <div>
@@ -993,6 +996,49 @@
             <button onclick="closeAddAccount()" class="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm transition-colors">取消</button>
             <button onclick="saveAccount()" class="flex-1 px-4 py-2.5 rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-sm font-medium transition-colors">验证并保存</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 注册向导弹窗（半自动注册） -->
+  <div id="modal-signup" class="fixed inset-0 z-[60] hidden">
+    <div class="absolute inset-0 bg-black/50 backdrop-blur-sm" onclick="closeSignupWizard()"></div>
+    <div class="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-full max-w-2xl">
+      <div class="glass rounded-2xl p-6 shadow-2xl max-h-[85vh] overflow-y-auto custom-scrollbar">
+        <div class="flex items-center justify-between mb-4">
+          <h3 class="text-lg font-bold">注册 Cloudflare 账号</h3>
+          <button onclick="closeSignupWizard()" class="text-slate-400 hover:text-slate-200"><svg class="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+        </div>
+        <div class="mb-4 p-3 rounded-xl bg-slate-100/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/50">
+          <p class="text-xs font-medium text-slate-500 mb-1">流程状态</p>
+          <p id="signup-status-text" class="text-sm">流程：备料入队 → 打开官网注册 → 自动填入邮箱密码 → 人工完成验证 → 粘贴 Key 入库。</p>
+        </div>
+        <p class="text-xs text-slate-500 mb-5">用法：点某项「<b class="text-green-600 dark:text-green-400">打开官网注册</b>」，应用会用系统浏览器打开 Cloudflare 注册页，请手动填写邮箱和密码（可点「复制邮箱／复制密码」），<b class="text-cf-orange">人机验证与提交均由你手动完成</b>。邮箱验证邮件看 Telegram 推送，拿到 Global API Key 后粘贴回来入库。应用不破解人机验证；队列密码与账户密码使用 AES-256-GCM 加密保存在本地。</p>
+        <div class="space-y-4 mb-6">
+          <p class="text-sm font-semibold">1. 备料（加入待注册队列）</p>
+          <div>
+            <label class="block text-sm font-medium mb-2">注册邮箱</label>
+            <input id="su-email" type="text" placeholder="例如：name@your-domain.com" class="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange">
+          </div>
+          <div>
+            <label class="block text-sm font-medium mb-2">密码（至少 8 位，含数字与特殊字符）</label>
+            <div class="flex gap-2">
+              <input id="su-password" type="password" autocomplete="new-password" placeholder="可手动输入，或点右侧自动生成" class="flex-1 px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange">
+              <button type="button" onclick="signupTogglePassword()" class="px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">显示</button>
+              <button type="button" onclick="signupGeneratePassword()" class="px-3 py-2.5 rounded-xl bg-cf-blue/10 text-cf-blue text-xs font-medium hover:bg-cf-blue/20 transition-colors">生成 20 位密码</button>
+            </div>
+          </div>
+          <button onclick="signupAddDraft()" class="w-full px-4 py-2.5 rounded-xl bg-cf-orange hover:bg-orange-600 text-white text-sm font-medium transition-colors">加入队列</button>
+        </div>
+        <div class="space-y-3 mb-6">
+          <p class="text-sm font-semibold">批量导入（可选）</p>
+          <textarea id="su-emails" rows="3" placeholder="每行一个邮箱，也可用逗号/分号分隔；系统自动生成强密码并跳过已在库/已在队列的邮箱" class="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none focus:border-cf-orange custom-scrollbar resize-y"></textarea>
+          <button onclick="signupBatchImport()" class="w-full px-4 py-2.5 rounded-xl bg-cf-blue/10 text-cf-blue text-sm font-medium hover:bg-cf-blue/20 transition-colors">批量生成密码并导入队列</button>
+        </div>
+        <div class="space-y-3">
+          <p class="text-sm font-semibold">2. 逐个完成注册（自动填入后人工验证）→ 3. 粘贴 Global API Key 入库</p>
+          <div id="signup-queue" class="space-y-3"></div>
         </div>
       </div>
     </div>
@@ -1030,7 +1076,7 @@
             </div>
             <p id="edit-acc-auth-desc" class="text-xs text-slate-500 mt-1.5">API Token 可精细控制权限范围，推荐优先使用。</p>
             <div id="edit-acc-auth-warning" class="hidden mt-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-600 dark:text-amber-400">
-              Global API Key 拥有该账号的全部权限，安全性低于 API Token。请到 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="underline">我的个人资料 → API 令牌</a> 页查看「Global API Key」（37 位十六进制），并填写与该密钥对应的 Cloudflare 登录邮箱。
+              Global API Key 拥有该账号的全部权限，安全性低于 API Token。请到 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="underline">我的个人资料 → API 令牌</a> 页查看「Global API Key」（cf_ 开头的新格式），并填写与该密钥对应的 Cloudflare 登录邮箱。
             </div>
           </div>
           <div>
@@ -1040,10 +1086,17 @@
           <div>
             <label id="edit-acc-token-label" class="block text-sm font-medium mb-2">API Token</label>
             <div class="relative">
-              <input id="edit-acc-token" type="password" autocomplete="new-password" placeholder="留空则保留原 Token" class="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 outline-none focus:border-cf-orange pr-12">
+              <input id="edit-acc-token" type="text" autocomplete="off" placeholder="当前密钥（可直接编辑）" class="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 outline-none focus:border-cf-orange pr-12">
               <button type="button" onclick="toggleEditTokenVisibility()" class="absolute right-2 top-1/2 -translate-y-1/2 z-10 w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-200/10 dark:hover:bg-slate-700/30 transition-colors"><svg id="edit-token-toggle-icon" class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg></button>
             </div>
-            <p class="text-xs text-slate-500 mt-2">留空则保留原来的密钥，填入新值会验证并更新。</p>
+          </div>
+          <div>
+            <label class="block text-sm font-medium mb-2">登录密码</label>
+            <div class="relative">
+              <input id="edit-acc-password" type="text" autocomplete="off" placeholder="当前登录密码（可直接编辑）" class="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 outline-none focus:border-cf-orange pr-12">
+              <button type="button" onclick="toggleEditPasswordVisibility()" class="absolute right-2 top-1/2 -translate-y-1/2 z-10 w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-200/10 dark:hover:bg-slate-700/30 transition-colors"><svg id="edit-password-toggle-icon" class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg></button>
+            </div>
+            <p class="text-xs text-slate-500 mt-2">编辑时显示明文并可直接修改；关闭弹窗后清空，列表不显示。</p>
           </div>
           <div class="flex gap-3 pt-2">
             <button onclick="closeEditAccount()" class="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm transition-colors">取消</button>

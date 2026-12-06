@@ -183,6 +183,26 @@
       </div>
     </section>
 
+    <!-- Signup wizard -->
+    <section class="card bg-slate-800/60 border border-slate-700/50 p-6 mb-8">
+      <h2 class="text-xl font-bold text-green-400 mb-4 flex items-center gap-2">
+        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z"></path></svg>
+        注册新账号（半自动注册向导）
+      </h2>
+      <div class="space-y-4 text-slate-300">
+        <p class="text-slate-400">还没有 Cloudflare 账号时，可用应用内的注册向导逐个注册。工具只负责备料、打开官网和最后入库；注册页面的填写、真人验证、邮箱验证与提交均由你手动完成，工具不会代填页面或代点提交。</p>
+        <ol class="list-decimal list-inside space-y-2 text-slate-300">
+          <li>点击仪表盘或账户管理页的 <strong>注册账号</strong>，填写注册邮箱，密码可点 <strong>生成 20 位密码</strong> 自动生成，然后 <strong>加入队列</strong>（可先攒多个，逐个处理）。</li>
+          <li>在队列项上点 <strong>打开官网注册</strong>，用复制按钮取用邮箱和密码，在官网手动填写并完成真人验证与提交。</li>
+          <li>查收验证邮件，点击其中的链接完成邮箱验证。</li>
+          <li>点 <strong>打开 API 令牌页</strong> 查看 Global API Key，粘贴回队列项，点 <strong>验证并入库</strong>，账号即保存到账户列表，向导会提示下一个待注册账号。</li>
+        </ol>
+        <div class="p-4 rounded-xl bg-slate-700/30 border border-slate-600/40 text-sm text-slate-300">
+          队列中的密码使用 AES-256-GCM 加密保存在本地，明文仅在点击「复制密码」时临时解密；队列进度会一直保留，可随时关掉向导，下次打开继续。
+        </div>
+      </div>
+    </section>
+
     <!-- Troubleshooting -->
     <section class="card bg-slate-800/60 border border-slate-700/50 p-6">
       <h2 class="text-xl font-bold text-green-400 mb-4 flex items-center gap-2">
@@ -196,7 +216,7 @@
         </div>
         <div>
           <h4 class="font-semibold text-slate-100">提示 6003 / 6111（Invalid format for Authorization header）？</h4>
-          <p class="text-slate-400 text-sm">说明你把 <strong>Global API Key</strong> 当成了 API Token。请在账户编辑里把认证方式切换为 <strong>Global API Key</strong> 并填写登录邮箱；应用在粘贴 37 位十六进制密钥时也会自动切换。</p>
+          <p class="text-slate-400 text-sm">说明你把 <strong>Global API Key</strong> 当成了 API Token。请在账户编辑里把认证方式切换为 <strong>Global API Key</strong> 并填写登录邮箱；应用在粘贴 cf_ 开头的新版密钥时也会自动切换。</p>
         </div>
         <div>
           <h4 class="font-semibold text-slate-100">某些页面没有数据？</h4>
